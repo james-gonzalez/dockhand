@@ -199,7 +199,7 @@ func (m Model) systemView() string {
 		if r.size > 0 {
 			pct = fmt.Sprintf(" (%d%%)", r.recl*100/r.size)
 		}
-		b.WriteString(fmt.Sprintf("%-13s%7d%8d%12s  %s%s\n", r.name, r.total, r.active, humanBytes(uint64(max(r.size, 0))), humanBytes(uint64(max(r.recl, 0))), pct))
+		fmt.Fprintf(&b, "%-13s%7d%8d%12s  %s%s\n", r.name, r.total, r.active, humanBytes(uint64(max(r.size, 0))), humanBytes(uint64(max(r.recl, 0))), pct)
 	}
 
 	c := pruneCandidates(*s, m.containers)

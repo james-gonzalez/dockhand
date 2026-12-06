@@ -39,7 +39,7 @@ func run(host, dockerContext string) error {
 	if err != nil {
 		return err
 	}
-	defer cli.Close()
+	defer func() { _ = cli.Close() }()
 
 	_, err = tea.NewProgram(ui.New(cli, h)).Run()
 	return err

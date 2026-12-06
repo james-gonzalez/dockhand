@@ -45,7 +45,7 @@ func streamLogs(ctx context.Context, cli *client.Client, id string, tty bool) <-
 			send(ctx, ch, logLine{text: "error: " + err.Error(), stderr: true})
 			return
 		}
-		defer rc.Close()
+		defer func() { _ = rc.Close() }()
 
 		if err := copyLogs(ctx, ch, rc, tty); err != nil && ctx.Err() == nil {
 			send(ctx, ch, logLine{text: "error: " + err.Error(), stderr: true})

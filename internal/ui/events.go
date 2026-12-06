@@ -144,12 +144,12 @@ func eventRows(evs []events.Message, containerName func(id string) string) []tab
 
 // eventState maps an event to a state colour key.
 func eventState(a events.Action) string {
-	switch {
-	case a == events.ActionStart || a == events.ActionUnPause || a == "health_status: healthy":
+	switch a {
+	case events.ActionStart, events.ActionUnPause, "health_status: healthy":
 		return "running"
-	case a == events.ActionDie || a == events.ActionKill || a == events.ActionOOM || a == events.ActionDestroy || a == "health_status: unhealthy":
+	case events.ActionDie, events.ActionKill, events.ActionOOM, events.ActionDestroy, "health_status: unhealthy":
 		return "exited"
-	case a == events.ActionStop || a == events.ActionPause || a == events.ActionRestart:
+	case events.ActionStop, events.ActionPause, events.ActionRestart:
 		return "paused"
 	}
 	return ""

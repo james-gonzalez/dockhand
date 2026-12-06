@@ -12,7 +12,7 @@ func TestCmdConnRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 
 	want := []byte("GET /_ping HTTP/1.1\r\n\r\n")
 	if _, err := conn.Write(want); err != nil {
@@ -47,7 +47,7 @@ func TestDialerCapturesStderr(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, _ = io.ReadAll(conn) // wait for the process to finish writing
-	conn.Close()
+	_ = conn.Close()
 	if got := d.Stderr(); got != "boom\n" {
 		t.Fatalf("stderr = %q", got)
 	}

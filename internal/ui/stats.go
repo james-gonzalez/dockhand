@@ -85,7 +85,7 @@ func streamStats(ctx context.Context, cli *client.Client, id string) <-chan samp
 		if err != nil {
 			return
 		}
-		defer res.Body.Close()
+		defer func() { _ = res.Body.Close() }()
 		dec := json.NewDecoder(res.Body)
 		for {
 			var s container.StatsResponse

@@ -157,7 +157,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-		if msg.String() == "?" && !(m.detail != nil && m.detail.filtering) {
+		if msg.String() == "?" && (m.detail == nil || !m.detail.filtering) {
 			m.help = true
 			return m, nil
 		}
