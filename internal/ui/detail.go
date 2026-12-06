@@ -32,6 +32,7 @@ type inspectMsg struct {
 	gen  int
 	json string
 	tty  bool
+	user string
 	err  error
 }
 
@@ -41,6 +42,7 @@ type detail struct {
 	gen  int // tags this view's async messages so stale ones are dropped
 	id   string
 	name string
+	user string // configured exec user; "" until inspect returns
 
 	tab       tab
 	logs      viewport.Model
@@ -83,8 +85,15 @@ func (d *detail) init() tea.Cmd {
 		if err := json.Indent(&buf, res.Raw, "", "  "); err != nil {
 			return inspectMsg{gen: gen, err: err}
 		}
-		tty := res.Container.Config != nil && res.Container.Config.Tty
-		return inspectMsg{gen: gen, json: buf.String(), tty: tty}
+		var tty bool
+		user := "root" // Docker's default when the image sets no USER
+		if cfg := res.Container.Config; cfg != nil {
+			tty = cfg.Tty
+			if cfg.User != "" {
+				user = cfg.User
+			}
+		}
+		return inspectMsg{gen: gen, json: buf.String(), tty: tty, user: user}
 	}
 }
 
@@ -107,6 +116,7 @@ func (d *detail) update(msg tea.Msg) (cmd tea.Cmd, done bool) {
 			return nil, false
 		}
 		d.inspect.SetContent(msg.json)
+		d.user = msg.user
 		ctx, cancel := context.WithCancel(context.Background())
 		d.cancel = cancel
 		d.following = true
@@ -204,7 +214,7 @@ func (d *detail) renderLogs() {
 	}
 }
 
-func (d *detail) view(host string) string {
+func (d *detail) view(host, notice string) string {
 	tabs := []string{"Logs", "Inspect"}
 	for i, t := range tabs {
 		if tab(i) == d.tab {
@@ -221,8 +231,14 @@ func (d *detail) view(host string) string {
 		body = errStyle.Render("error: " + d.err.Error())
 	}
 
+	shells := "e shell · r root"
+	if d.user != "" {
+		shells = "e shell (" + d.user + ") · r root"
+	}
 	var footer string
 	switch {
+	case notice != "":
+		footer = errStyle.Render(notice)
 	case d.filtering:
 		footer = d.filter.View()
 	case d.tab == tabLogs:
@@ -230,12 +246,12 @@ func (d *detail) view(host string) string {
 		if !d.following {
 			state = "stream ended"
 		}
-		footer = dimStyle.Render("esc back · tab inspect · / filter · g/G top/bottom · " + state)
+		footer = dimStyle.Render("esc back · tab inspect · / filter · " + shells + " · g/G top/bottom · " + state)
 		if q := d.filter.Value(); q != "" {
 			footer = dimStyle.Render("filter: ") + q + dimStyle.Render(" (esc to clear) · ") + dimStyle.Render(state)
 		}
 	default:
-		footer = dimStyle.Render("esc back · tab logs · g/G top/bottom")
+		footer = dimStyle.Render("esc back · tab logs · " + shells + " · g/G top/bottom")
 	}
 	return title + "\n\n" + body + "\n\n" + footer
 }

@@ -54,6 +54,7 @@ type Model struct {
 	containers []container.Summary // sorted by name
 	detail     *detail             // open container view, or nil
 	gen        int                 // incremented per detail view; tags its async messages
+	notice     string              // shown in the footer until the next key press
 }
 
 func New(cli *client.Client, host string) Model {
@@ -82,8 +83,16 @@ func tick() tea.Cmd {
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyPressMsg:
-		if msg.String() == "ctrl+c" || (msg.String() == "q" && (m.detail == nil || !m.detail.filtering)) {
+		m.notice = ""
+		typing := m.detail != nil && m.detail.filtering
+		switch k := msg.String(); {
+		case k == "ctrl+c", k == "q" && !typing:
 			return m, tea.Quit
+		case (k == "e" || k == "r") && !typing:
+			if id, name, ok := m.target(); ok {
+				return m, shell(m.host, id, name, k == "r")
+			}
+			return m, nil
 		}
 		if m.detail != nil {
 			cmd, done := m.detail.update(msg)
@@ -108,6 +117,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.detail.resize(msg.Width, msg.Height)
 		}
 		return m, nil
+	case execDoneMsg:
+		m.notice = msg.notice
+		return m, nil
+	case execProbeMsg:
+		return m, probe(msg)
 	case inspectMsg, logMsg, logEndMsg:
 		if m.detail == nil || msgGen(msg) != m.detail.gen {
 			return m, nil // from a view that has since been closed
@@ -142,6 +156,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
+// target is the container that e/r act on: the open one, else the selected row.
+func (m Model) target() (id, label string, ok bool) {
+	if m.detail != nil {
+		return m.detail.id, m.detail.name, true
+	}
+	if len(m.containers) == 0 {
+		return "", "", false
+	}
+	c := m.containers[m.table.Cursor()]
+	return c.ID, name(c), true
+}
+
 func msgGen(msg tea.Msg) int {
 	switch msg := msg.(type) {
 	case inspectMsg:
@@ -165,18 +191,21 @@ func (m Model) View() tea.View {
 		host = "default socket"
 	}
 	if m.detail != nil {
-		v := tea.NewView(m.detail.view(host))
+		v := tea.NewView(m.detail.view(host, m.notice))
 		v.AltScreen = true
 		return v
 	}
 	title := titleStyle.Render("dockhand") + dimStyle.Render(" · "+host)
 
-	status := dimStyle.Render(fmt.Sprintf("%d containers · ↑/↓ move · enter open · q quit", len(m.table.Rows())))
+	status := dimStyle.Render(fmt.Sprintf("%d containers · ↑/↓ move · enter open · e shell · r root shell · q quit", len(m.table.Rows())))
 	if !m.updated.IsZero() {
 		status += dimStyle.Render(" · updated " + m.updated.Format("15:04:05"))
 	}
 	if m.err != nil {
 		status = errStyle.Render("error: " + m.err.Error())
+	}
+	if m.notice != "" {
+		status = errStyle.Render(m.notice)
 	}
 
 	v := tea.NewView(title + "\n\n" + m.table.View() + "\n" + status)
