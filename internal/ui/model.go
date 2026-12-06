@@ -13,6 +13,10 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/events"
+	imagetypes "github.com/moby/moby/api/types/image"
+	"github.com/moby/moby/api/types/network"
+	"github.com/moby/moby/api/types/volume"
 	"github.com/moby/moby/client"
 )
 
@@ -58,6 +62,19 @@ type Model struct {
 	gen        int                 // incremented per detail view; tags its async messages
 	notice     string              // styled; shown in the footer until the next key press
 	confirm    *pending            // action awaiting y/N
+
+	page     page
+	res      table.Model // table for every page except Containers
+	images   []imagetypes.Summary
+	networks []network.Summary
+	volumes  []volume.Volume
+
+	evs       []events.Message // oldest first, capped at maxEvents
+	execEvs   []events.Message // healthchecks make these constant; kept apart so they can't evict the rest
+	evRes     client.EventsResult
+	lastEvent int64 // TimeNano of the newest event, to resume after a reconnect
+	evErr     error
+	showExec  bool
 }
 
 type pending struct {
@@ -66,11 +83,12 @@ type pending struct {
 }
 
 func New(cli *client.Client, host string) Model {
-	t := table.New(table.WithFocused(true))
-	return Model{cli: cli, host: host, table: t}
+	return Model{cli: cli, host: host, table: table.New(table.WithFocused(true)), res: table.New(table.WithFocused(true))}
 }
 
-func (m Model) Init() tea.Cmd { return m.fetch }
+func (m Model) Init() tea.Cmd {
+	return tea.Batch(m.fetch, func() tea.Msg { return eventsReconnectMsg{} }) // the latter opens the event stream
+}
 
 func (m Model) fetch() tea.Msg {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -130,7 +148,27 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return m, cmd
 		}
-		if msg.String() == "enter" && len(m.containers) > 0 {
+		switch k := msg.String(); k {
+		case "tab", "shift+tab", "1", "2", "3", "4", "5":
+			switch k {
+			case "tab":
+				m.page = (m.page + 1) % numPages
+			case "shift+tab":
+				m.page = (m.page + numPages - 1) % numPages
+			default:
+				m.page = page(k[0] - '1')
+			}
+			m.res.SetCursor(0)
+			m.renderRes()
+			return m, fetchPage(m.cli, m.page)
+		case "x":
+			if m.page == pageEvents {
+				m.showExec = !m.showExec
+				m.renderRes()
+				return m, nil
+			}
+		}
+		if msg.String() == "enter" && m.page == pageContainers && len(m.containers) > 0 {
 			c := m.containers[m.table.Cursor()]
 			m.gen++
 			m.detail = newDetail(m.cli, m.gen, c.ID, name(c), m.width, m.height)
@@ -140,7 +178,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width, m.height = msg.Width, msg.Height
 		m.table.SetWidth(msg.Width)
 		m.table.SetHeight(msg.Height - 4) // title + blank line + status line
+		m.res.SetWidth(msg.Width)
+		m.res.SetHeight(msg.Height - 4)
 		m.render()
+		m.renderRes()
 		if m.detail != nil {
 			m.detail.resize(msg.Width, msg.Height)
 		}
@@ -170,7 +211,47 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd, _ := m.detail.update(msg)
 		return m, cmd
 	case tickMsg:
-		return m, m.fetch
+		return m, tea.Batch(m.fetch, fetchPage(m.cli, m.page))
+	case imagesMsg:
+		m.images = msg
+		m.renderRes()
+		return m, nil
+	case networksMsg:
+		m.networks = msg
+		m.renderRes()
+		return m, nil
+	case volumesMsg:
+		m.volumes = msg
+		m.renderRes()
+		return m, nil
+	case eventsReconnectMsg:
+		var cmd tea.Cmd
+		m.evRes, cmd = subscribe(context.Background(), m.cli, m.lastEvent)
+		return m, cmd
+	case eventsErrMsg:
+		m.evErr = msg.err
+		return m, tea.Tick(eventsReconnect, func(time.Time) tea.Msg { return eventsReconnectMsg{} })
+	case eventsMsg:
+		m.evErr = nil
+		refresh := false
+		for _, e := range msg {
+			m.lastEvent = e.TimeNano
+			if isExec(e) {
+				m.execEvs = appendCapped(m.execEvs, e)
+				continue
+			}
+			m.evs = appendCapped(m.evs, e)
+			// Live state changes refresh the list now rather than at the next
+			// poll; the startup backlog is skipped, or it would refresh needlessly.
+			refresh = refresh || (refreshesContainers(e) && time.Since(time.Unix(0, e.TimeNano)) < 10*time.Second)
+		}
+		if m.page == pageEvents {
+			m.renderRes()
+		}
+		if refresh {
+			return m, tea.Batch(waitEvent(m.evRes), m.refresh)
+		}
+		return m, waitEvent(m.evRes)
 	case containersMsg:
 		m.setContainers(msg)
 		return m, tick()
@@ -184,6 +265,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	if m.detail != nil {
 		cmd, _ := m.detail.update(msg) // e.g. mouse wheel, cursor blink
+		return m, cmd
+	}
+
+	if m.page != pageContainers {
+		var cmd tea.Cmd
+		m.res, cmd = m.res.Update(msg)
 		return m, cmd
 	}
 
@@ -205,6 +292,46 @@ func (m *Model) setContainers(cs []container.Summary) {
 		m.table.SetCursor(len(cs) - 1) // e.g. the last row was just removed
 	}
 	m.render()
+	m.renderRes() // "used by" columns depend on containers
+}
+
+// renderRes rebuilds the table for the current non-container page.
+func (m *Model) renderRes() {
+	var titles []string
+	var rows []table.Row
+	flex := 0
+	switch m.page {
+	case pageImages:
+		titles, flex = []string{"IMAGE", "ID", "SIZE", "CREATED", "USED BY"}, 4
+		rows = imageRows(m.images, m.containers)
+	case pageNetworks:
+		titles, flex = []string{"NAME", "DRIVER", "SCOPE", "SUBNET", "CONTAINERS"}, 4
+		rows = networkRows(m.networks, m.containers)
+	case pageVolumes:
+		titles, flex = []string{"NAME", "DRIVER", "CREATED", "USED BY"}, 3
+		rows = volumeRows(m.volumes, m.containers)
+	case pageEvents:
+		titles, flex = []string{"TIME", "TYPE", "ACTION", "NAME", "DETAILS"}, 4
+		evs := m.evs
+		if m.showExec {
+			evs = merge(m.evs, m.execEvs)
+		}
+		rows = eventRows(evs, m.containerName)
+	default:
+		return
+	}
+	m.res.SetRows(nil) // columns and rows must agree while switching pages
+	m.res.SetColumns(fitColumns(titles, rows, m.width, flex))
+	m.res.SetRows(rows)
+}
+
+func (m Model) containerName(id string) string {
+	for _, c := range m.containers {
+		if c.ID == id {
+			return name(c)
+		}
+	}
+	return shortID(id)
 }
 
 // refresh re-lists containers right away, e.g. after an action, without
@@ -235,12 +362,13 @@ func (m Model) stateOf(id string) container.ContainerState {
 	return ""
 }
 
-// target is the container that keys act on: the open one, else the selected row.
+// target is the container that keys act on: the open one, else the selected
+// row on the Containers page. Other pages have no target.
 func (m Model) target() (id, label string, ok bool) {
 	if m.detail != nil {
 		return m.detail.id, m.detail.name, true
 	}
-	if len(m.containers) == 0 {
+	if m.page != pageContainers || len(m.containers) == 0 {
 		return "", "", false
 	}
 	c := m.containers[m.table.Cursor()]
@@ -280,10 +408,42 @@ func (m Model) View() tea.View {
 		v.AltScreen = true
 		return v
 	}
-	title := titleStyle.Render("dockhand") + dimStyle.Render(" · "+host)
+	tabs := make([]string, numPages)
+	for i, n := range pageNames {
+		if page(i) == m.page {
+			tabs[i] = activeTabStyle.Render(n)
+		} else {
+			tabs[i] = tabStyle.Render(n)
+		}
+	}
+	title := titleStyle.Render("dockhand") + dimStyle.Render(" · "+host) + "  " + strings.Join(tabs, "")
 
-	status := dimStyle.Render(fmt.Sprintf("%d containers · enter open · e shell · r root shell · s stop/start · R restart · p pause · D remove · q quit", len(m.table.Rows())))
-	if !m.updated.IsZero() {
+	body := m.res.View()
+	n := len(m.res.Rows())
+	var status string
+	switch m.page {
+	case pageContainers:
+		body = m.table.View()
+		status = dimStyle.Render(fmt.Sprintf("%d containers · enter open · e shell · r root shell · s stop/start · R restart · p pause · D remove · tab switch · q quit", len(m.table.Rows())))
+	case pageEvents:
+		exec := "exec events hidden, x to show"
+		if m.showExec {
+			exec = "x to hide exec events"
+		}
+		// The daemon only retains its last 256 events, so history is often far
+		// shorter than eventsBacklog; report what we actually have.
+		since := ""
+		if oldest := merge(m.evs[:min(len(m.evs), 1)], m.execEvs[:min(len(m.execEvs), 1)]); len(oldest) > 0 {
+			since = " since " + time.Unix(0, oldest[0].TimeNano).Local().Format("15:04:05")
+		}
+		status = dimStyle.Render(fmt.Sprintf("%d events%s · %s · tab switch · q quit", n, since, exec))
+		if m.evErr != nil {
+			status = errStyle.Render("event stream: " + m.evErr.Error() + " (reconnecting)")
+		}
+	default:
+		status = dimStyle.Render(fmt.Sprintf("%d %s · tab switch · q quit", n, strings.ToLower(pageNames[m.page])))
+	}
+	if !m.updated.IsZero() && m.page != pageEvents {
 		status += dimStyle.Render(" · updated " + m.updated.Format("15:04:05"))
 	}
 	if m.err != nil {
@@ -294,7 +454,7 @@ func (m Model) View() tea.View {
 	}
 	status = ansi.Truncate(status, max(m.width, 1), "…") // a wrapped footer would push the table up
 
-	v := tea.NewView(title + "\n\n" + m.table.View() + "\n" + status)
+	v := tea.NewView(title + "\n\n" + body + "\n" + status)
 	v.AltScreen = true
 	return v
 }

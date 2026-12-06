@@ -93,3 +93,17 @@ func TestRemoveClosesOpenView(t *testing.T) {
 		t.Error("detail view of a removed container should close")
 	}
 }
+
+func TestActionKeysOnlyOnContainersPage(t *testing.T) {
+	m := New(nil, "")
+	m.setContainers([]container.Summary{{ID: "abc", Names: []string{"/web"}, State: container.StateRunning}})
+	for _, k := range []string{"2", "3", "4", "5"} {
+		next, _ := m.Update(key(k))
+		pm := next.(Model)
+		for _, a := range []string{"s", "R", "p", "D", "e", "r"} {
+			if next, cmd := pm.Update(key(a)); cmd != nil || next.(Model).confirm != nil {
+				t.Errorf("%s on page %s acted on the hidden container selection", a, k)
+			}
+		}
+	}
+}

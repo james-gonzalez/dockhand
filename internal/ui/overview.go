@@ -283,7 +283,7 @@ func (o *overview) mounts(w int) string {
 	for i, m := range o.info.Mounts {
 		src := m.Source
 		if m.Name != "" && m.Type == "volume" {
-			src = "volume " + shortID(m.Name) // more meaningful than its /var/lib/docker path; anonymous names are 64-char hashes
+			src = "volume " + volumeName(m.Name) // more meaningful than its /var/lib/docker path
 		}
 		mode := ""
 		if !m.RW {
