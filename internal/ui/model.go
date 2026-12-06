@@ -122,7 +122,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case execProbeMsg:
 		return m, probe(msg)
-	case inspectMsg, logMsg, logEndMsg:
+	case inspectMsg, inspectTickMsg, logMsg, logEndMsg, statsMsg, statsEndMsg:
 		if m.detail == nil || msgGen(msg) != m.detail.gen {
 			return m, nil // from a view that has since been closed
 		}
@@ -175,6 +175,12 @@ func msgGen(msg tea.Msg) int {
 	case logMsg:
 		return msg.gen
 	case logEndMsg:
+		return msg.gen
+	case inspectTickMsg:
+		return msg.gen
+	case statsMsg:
+		return msg.gen
+	case statsEndMsg:
 		return msg.gen
 	}
 	return -1

@@ -12,15 +12,20 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 )
 
 type tab int
 
 const (
-	tabLogs tab = iota
+	tabOverview tab = iota
+	tabLogs
 	tabInspect
+	numTabs
 )
+
+const inspectInterval = 3 * time.Second
 
 var (
 	activeTabStyle = lipgloss.NewStyle().Bold(true).Reverse(true).Padding(0, 1)
@@ -28,15 +33,20 @@ var (
 	stderrStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("1"))
 )
 
-type inspectMsg struct {
-	gen  int
-	json string
-	tty  bool
-	user string
-	err  error
-}
+type (
+	inspectMsg struct {
+		gen  int
+		info *container.InspectResponse
+		json string
+		tty  bool
+		user string
+		err  error
+	}
+	inspectTickMsg struct{ gen int }
+)
 
-// detail is the full-screen view of one container: followed logs and inspect output.
+// detail is the full-screen view of one container: a live overview,
+// followed logs, and inspect output.
 type detail struct {
 	cli  *client.Client
 	gen  int // tags this view's async messages so stale ones are dropped
@@ -45,6 +55,10 @@ type detail struct {
 	user string // configured exec user; "" until inspect returns
 
 	tab       tab
+	width     int
+	over      viewport.Model
+	ov        overview
+	statsCh   <-chan sample
 	logs      viewport.Model
 	inspect   viewport.Model
 	filter    textinput.Model
@@ -54,6 +68,7 @@ type detail struct {
 	logCh     <-chan logLine
 	following bool // log stream still open
 	err       error
+	ctx       context.Context // cancelled when the view closes; parents all its requests and streams
 	cancel    context.CancelFunc
 }
 
@@ -61,10 +76,11 @@ func newDetail(cli *client.Client, gen int, id, name string, width, height int) 
 	f := textinput.New()
 	f.Prompt = "/"
 	f.Placeholder = "filter logs"
+	ctx, cancel := context.WithCancel(context.Background())
 	d := &detail{
 		cli: cli, gen: gen, id: id, name: name,
-		logs: viewport.New(), inspect: viewport.New(), filter: f,
-		cancel: func() {}, // replaced when the log stream starts
+		over: viewport.New(), logs: viewport.New(), inspect: viewport.New(), filter: f,
+		ctx: ctx, cancel: cancel,
 	}
 	d.logs.SoftWrap = true
 	d.inspect.SoftWrap = true
@@ -73,9 +89,9 @@ func newDetail(cli *client.Client, gen int, id, name string, width, height int) 
 }
 
 func (d *detail) init() tea.Cmd {
-	cli, id, gen := d.cli, d.id, d.gen
+	cli, id, gen, parent := d.cli, d.id, d.gen, d.ctx
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 		defer cancel()
 		res, err := cli.ContainerInspect(ctx, id, client.ContainerInspectOptions{})
 		if err != nil {
@@ -93,36 +109,68 @@ func (d *detail) init() tea.Cmd {
 				user = cfg.User
 			}
 		}
-		return inspectMsg{gen: gen, json: buf.String(), tty: tty, user: user}
+		return inspectMsg{gen: gen, info: &res.Container, json: buf.String(), tty: tty, user: user}
 	}
 }
 
 func (d *detail) close() { d.cancel() }
 
 func (d *detail) resize(width, height int) {
-	for _, vp := range []*viewport.Model{&d.logs, &d.inspect} {
+	d.width = width
+	for _, vp := range []*viewport.Model{&d.over, &d.logs, &d.inspect} {
 		vp.SetWidth(width)
 		vp.SetHeight(max(height-4, 1)) // title + blank line + footer + blank line
 	}
 	d.filter.SetWidth(max(width-2, 10))
+	d.renderOverview()
 }
+
+func (d *detail) renderOverview() { d.over.SetContent(d.ov.render(d.width)) }
 
 // update handles a message; done reports that the user asked to leave the view.
 func (d *detail) update(msg tea.Msg) (cmd tea.Cmd, done bool) {
 	switch msg := msg.(type) {
+	case inspectTickMsg:
+		return d.init(), false
+
 	case inspectMsg:
+		gen := d.gen
+		cmds := []tea.Cmd{tea.Tick(inspectInterval, func(time.Time) tea.Msg { return inspectTickMsg{gen} })}
 		if msg.err != nil {
-			d.err = msg.err
-			return nil, false
+			if d.ov.info == nil {
+				d.err = msg.err // first load failed; later refreshes keep the last good data
+			}
+			return tea.Batch(cmds...), false
 		}
-		d.inspect.SetContent(msg.json)
+		d.err = nil
+		d.ov.info = msg.info
 		d.user = msg.user
-		ctx, cancel := context.WithCancel(context.Background())
-		d.cancel = cancel
-		d.following = true
-		// The stream starts only now: inspect tells us whether the container has a TTY.
-		d.logCh = streamLogs(ctx, d.cli, d.id, msg.tty)
-		return waitLogs(d.gen, d.logCh), false
+		if d.logCh == nil {
+			d.inspect.SetContent(msg.json) // set once, so refreshes don't reset the scroll position
+			d.following = true
+			// The log stream starts only now: inspect tells us whether the container has a TTY.
+			d.logCh = streamLogs(d.ctx, d.cli, d.id, msg.tty)
+			cmds = append(cmds, waitLogs(d.gen, d.logCh))
+		}
+		// (Re)start stats whenever the container is running without a stream,
+		// e.g. on open, or after it restarts.
+		if msg.info.State != nil && msg.info.State.Running && !d.ov.streaming {
+			d.ov.streaming = true
+			d.statsCh = streamStats(d.ctx, d.cli, d.id)
+			cmds = append(cmds, waitStats(d.gen, d.statsCh))
+		}
+		d.renderOverview()
+		return tea.Batch(cmds...), false
+
+	case statsMsg:
+		d.ov.add(msg.s)
+		d.renderOverview()
+		return waitStats(d.gen, d.statsCh), false
+
+	case statsEndMsg:
+		d.ov.streaming = false
+		d.renderOverview()
+		return nil, false
 
 	case logMsg:
 		d.lines = append(d.lines, msg.lines...)
@@ -164,7 +212,10 @@ func (d *detail) update(msg tea.Msg) (cmd tea.Cmd, done bool) {
 			}
 			return nil, true
 		case "tab":
-			d.tab = 1 - d.tab
+			d.tab = (d.tab + 1) % numTabs
+			return nil, false
+		case "shift+tab":
+			d.tab = (d.tab + numTabs - 1) % numTabs
 			return nil, false
 		case "/":
 			if d.tab == tabLogs {
@@ -186,7 +237,10 @@ func (d *detail) update(msg tea.Msg) (cmd tea.Cmd, done bool) {
 }
 
 func (d *detail) active() *viewport.Model {
-	if d.tab == tabInspect {
+	switch d.tab {
+	case tabOverview:
+		return &d.over
+	case tabInspect:
 		return &d.inspect
 	}
 	return &d.logs
@@ -215,7 +269,7 @@ func (d *detail) renderLogs() {
 }
 
 func (d *detail) view(host, notice string) string {
-	tabs := []string{"Logs", "Inspect"}
+	tabs := []string{"Overview", "Logs", "Inspect"}
 	for i, t := range tabs {
 		if tab(i) == d.tab {
 			tabs[i] = activeTabStyle.Render(t)
@@ -246,12 +300,12 @@ func (d *detail) view(host, notice string) string {
 		if !d.following {
 			state = "stream ended"
 		}
-		footer = dimStyle.Render("esc back · tab inspect · / filter · " + shells + " · g/G top/bottom · " + state)
+		footer = dimStyle.Render("esc back · tab next · / filter · " + shells + " · g/G top/bottom · " + state)
 		if q := d.filter.Value(); q != "" {
 			footer = dimStyle.Render("filter: ") + q + dimStyle.Render(" (esc to clear) · ") + dimStyle.Render(state)
 		}
 	default:
-		footer = dimStyle.Render("esc back · tab logs · " + shells + " · g/G top/bottom")
+		footer = dimStyle.Render("esc back · tab next · " + shells + " · ↑/↓ scroll")
 	}
 	return title + "\n\n" + body + "\n\n" + footer
 }
