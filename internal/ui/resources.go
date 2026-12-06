@@ -25,10 +25,11 @@ const (
 	pageNetworks
 	pageVolumes
 	pageEvents
+	pageSystem
 	numPages
 )
 
-var pageNames = [numPages]string{"Containers", "Images", "Networks", "Volumes", "Events"}
+var pageNames = [numPages]string{"Containers", "Images", "Networks", "Volumes", "Events", "System"}
 
 type (
 	imagesMsg   []imagetypes.Summary
@@ -56,6 +57,8 @@ func fetchPage(cli *client.Client, p page) tea.Cmd {
 			res, err := cli.VolumeList(ctx, client.VolumeListOptions{})
 			return volumesMsg(res.Items), err
 		}
+	case pageSystem:
+		return fetchSystem(cli)
 	default:
 		return nil
 	}

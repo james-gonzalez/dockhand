@@ -19,8 +19,16 @@ var helpSections = []struct {
 	}},
 	{"Lists", [][2]string{
 		{"tab, shift+tab", "next / previous page"},
-		{"1-5", "Containers, Images, Networks, Volumes, Events"},
+		{"1-6", "Containers, Images, Networks, Volumes, Events, System"},
 		{"x", "Events: show / hide healthcheck exec events"},
+	}},
+	{"System (each prune shows what it removes and asks first)", [][2]string{
+		{"c", "prune stopped containers"},
+		{"i / I", "prune dangling images / all images not used by a container"},
+		{"n", "prune unused networks"},
+		{"v", "prune unused anonymous volumes (named volumes are never pruned)"},
+		{"b", "prune unused build cache"},
+		{"u", "refresh disk usage"},
 	}},
 	{"Containers (in the list or an open container)", [][2]string{
 		{"enter", "open: live overview, logs, inspect"},

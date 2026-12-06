@@ -81,6 +81,14 @@ type Model struct {
 	filter    textinput.Model // list filter; cleared when switching pages
 	filtering bool            // typing into filter
 	help      bool            // help screen open
+
+	sys *systemMsg // System page data; fetched on demand, not polled
+}
+
+// pruneNames label each System-page prune key in the footer.
+var pruneNames = map[string]string{
+	"c": "stopped containers", "i": "dangling images", "I": "unused images",
+	"n": "unused networks", "v": "anonymous volumes", "b": "build cache",
 }
 
 type pending struct {
@@ -184,7 +192,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 		switch k := msg.String(); k {
-		case "tab", "shift+tab", "1", "2", "3", "4", "5":
+		case "tab", "shift+tab", "1", "2", "3", "4", "5", "6":
 			switch k {
 			case "tab":
 				m.page = (m.page + 1) % numPages
@@ -197,8 +205,26 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.clearFilter() // also re-renders
 			return m, fetchPage(m.cli, m.page)
 		case "/":
+			if m.page == pageSystem {
+				return m, nil // nothing to filter
+			}
 			m.filtering = true
 			return m, m.filter.Focus()
+		case "c", "i", "I", "n", "v", "b", "u":
+			if m.page != pageSystem {
+				break
+			}
+			if k == "u" || m.sys == nil {
+				return m, fetchSystem(m.cli)
+			}
+			act, count, _ := pruneFor(k, pruneCandidates(*m.sys, m.containers))
+			if count == 0 {
+				m.notice = dimStyle.Render("no " + pruneNames[k] + " to prune")
+				return m, nil
+			}
+			m.confirm = &pending{act, "", pruneNames[k]}
+			m.notice = pendingStyle.Render(act.confirm + " [y/N]")
+			return m, nil
 		case "esc":
 			if m.filter.Value() != "" {
 				m.clearFilter()
@@ -238,13 +264,23 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.notice = errStyle.Render(msg.act.verb + " " + msg.name + ": " + msg.err.Error())
 		} else {
-			m.notice = okStyle.Render(msg.act.verb + " " + msg.name + ": done")
+			done := "done"
+			if msg.result != "" {
+				done = msg.result
+			}
+			m.notice = okStyle.Render(msg.act.verb + " " + msg.name + ": " + done)
 			if msg.act.removes && m.detail != nil && m.detail.id == msg.id {
 				m.detail.close() // its container no longer exists
 				m.detail = nil
 			}
 		}
+		if msg.act.verb == "prune" {
+			return m, tea.Batch(m.refresh, fetchSystem(m.cli))
+		}
 		return m, m.refresh
+	case systemMsg:
+		m.sys = &msg
+		return m, nil
 	case execProbeMsg:
 		return m, probe(msg)
 	case inspectMsg, inspectTickMsg, logMsg, logEndMsg, statsMsg, statsEndMsg:
@@ -254,6 +290,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd, _ := m.detail.update(msg)
 		return m, cmd
 	case tickMsg:
+		if m.page == pageSystem {
+			return m, m.fetch // disk usage is too expensive to poll
+		}
 		return m, tea.Batch(m.fetch, fetchPage(m.cli, m.page))
 	case imagesMsg:
 		m.images = msg
@@ -531,6 +570,9 @@ func (m Model) View() tea.View {
 		if m.evErr != nil {
 			status = errStyle.Render("event stream: " + m.evErr.Error() + " (reconnecting)")
 		}
+	case pageSystem:
+		body = m.systemView()
+		status = dimStyle.Render("c/i/I/n/v/b prune · u refresh · tab switch · ? help")
 	default:
 		status = dimStyle.Render(fmt.Sprintf("%d %s · / filter · tab switch · ? help", n, strings.ToLower(pageNames[m.page])))
 	}

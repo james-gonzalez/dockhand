@@ -25,14 +25,15 @@ type action struct {
 	doing   string // "stopping", shown while it runs
 	confirm string // prompt; empty means run without asking
 	removes bool   // container is gone afterwards
-	run     func(ctx context.Context, cli *client.Client, id string) error
+	run     func(ctx context.Context, cli *client.Client, id string) (result string, err error)
 }
 
 type actionDoneMsg struct {
-	act  action
-	id   string
-	name string
-	err  error
+	act    action
+	id     string
+	name   string
+	result string // optional detail for the footer, e.g. space reclaimed
+	err    error
 }
 
 // actionFor maps a key to the action it means for a container in the given
@@ -43,34 +44,34 @@ func actionFor(key string, state container.ContainerState, name string) (action,
 	case "s":
 		if running || state == container.StatePaused {
 			return action{verb: "stop", doing: "stopping", confirm: "Stop " + name + "?",
-				run: func(ctx context.Context, cli *client.Client, id string) error {
+				run: func(ctx context.Context, cli *client.Client, id string) (string, error) {
 					_, err := cli.ContainerStop(ctx, id, client.ContainerStopOptions{})
-					return err
+					return "", err
 				}}, true
 		}
 		return action{verb: "start", doing: "starting",
-			run: func(ctx context.Context, cli *client.Client, id string) error {
+			run: func(ctx context.Context, cli *client.Client, id string) (string, error) {
 				_, err := cli.ContainerStart(ctx, id, client.ContainerStartOptions{})
-				return err
+				return "", err
 			}}, true
 	case "R":
 		return action{verb: "restart", doing: "restarting", confirm: "Restart " + name + "?",
-			run: func(ctx context.Context, cli *client.Client, id string) error {
+			run: func(ctx context.Context, cli *client.Client, id string) (string, error) {
 				_, err := cli.ContainerRestart(ctx, id, client.ContainerRestartOptions{})
-				return err
+				return "", err
 			}}, true
 	case "p":
 		if state == container.StatePaused {
 			return action{verb: "unpause", doing: "unpausing",
-				run: func(ctx context.Context, cli *client.Client, id string) error {
+				run: func(ctx context.Context, cli *client.Client, id string) (string, error) {
 					_, err := cli.ContainerUnpause(ctx, id, client.ContainerUnpauseOptions{})
-					return err
+					return "", err
 				}}, true
 		}
 		return action{verb: "pause", doing: "pausing", confirm: "Pause " + name + "?",
-			run: func(ctx context.Context, cli *client.Client, id string) error {
+			run: func(ctx context.Context, cli *client.Client, id string) (string, error) {
 				_, err := cli.ContainerPause(ctx, id, client.ContainerPauseOptions{})
-				return err
+				return "", err
 			}}, true
 	case "D":
 		prompt := "Remove " + name + "?"
@@ -78,10 +79,10 @@ func actionFor(key string, state container.ContainerState, name string) (action,
 			prompt = "Remove " + name + "? It is " + string(state) + " and will be killed first."
 		}
 		return action{verb: "remove", doing: "removing", confirm: prompt, removes: true,
-			run: func(ctx context.Context, cli *client.Client, id string) error {
+			run: func(ctx context.Context, cli *client.Client, id string) (string, error) {
 				// Force covers running/paused containers; named and anonymous volumes are kept.
 				_, err := cli.ContainerRemove(ctx, id, client.ContainerRemoveOptions{Force: true})
-				return err
+				return "", err
 			}}, true
 	}
 	return action{}, false
@@ -91,6 +92,7 @@ func runAction(cli *client.Client, act action, id, name string) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), actionTimeout)
 		defer cancel()
-		return actionDoneMsg{act: act, id: id, name: name, err: act.run(ctx, cli, id)}
+		result, err := act.run(ctx, cli, id)
+		return actionDoneMsg{act: act, id: id, name: name, result: result, err: err}
 	}
 }
