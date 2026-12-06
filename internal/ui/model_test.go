@@ -20,7 +20,7 @@ func TestRowsFormatted(t *testing.T) {
 	want := [][]string{
 		{"db", "exited", "postgres", "Exited (0)", "aaaaaaaaaaaa"},
 		{"web", "unhealthy", "nginx:1.27", "Up 2 hours", "bbbbbbbbbbbb"}, // digest stripped, health wins
-		{"cccccccccccc", "created", "alpine", "", "cccccccccccc"},       // no name falls back to short ID
+		{"cccccccccccc", "created", "alpine", "", "cccccccccccc"},        // no name falls back to short ID
 	}
 	for i := range want {
 		for j := range want[i] {

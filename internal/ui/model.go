@@ -49,8 +49,11 @@ type Model struct {
 	err     error
 	updated time.Time
 	width   int
+	height  int
 
 	containers []container.Summary // sorted by name
+	detail     *detail             // open container view, or nil
+	gen        int                 // incremented per detail view; tags its async messages
 }
 
 func New(cli *client.Client, host string) Model {
@@ -79,16 +82,38 @@ func tick() tea.Cmd {
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyPressMsg:
-		switch msg.String() {
-		case "q", "ctrl+c":
+		if msg.String() == "ctrl+c" || (msg.String() == "q" && (m.detail == nil || !m.detail.filtering)) {
 			return m, tea.Quit
 		}
+		if m.detail != nil {
+			cmd, done := m.detail.update(msg)
+			if done {
+				m.detail.close()
+				m.detail = nil
+			}
+			return m, cmd
+		}
+		if msg.String() == "enter" && len(m.containers) > 0 {
+			c := m.containers[m.table.Cursor()]
+			m.gen++
+			m.detail = newDetail(m.cli, m.gen, c.ID, name(c), m.width, m.height)
+			return m, m.detail.init()
+		}
 	case tea.WindowSizeMsg:
-		m.width = msg.Width
+		m.width, m.height = msg.Width, msg.Height
 		m.table.SetWidth(msg.Width)
 		m.table.SetHeight(msg.Height - 4) // title + blank line + status line
 		m.render()
+		if m.detail != nil {
+			m.detail.resize(msg.Width, msg.Height)
+		}
 		return m, nil
+	case inspectMsg, logMsg, logEndMsg:
+		if m.detail == nil || msgGen(msg) != m.detail.gen {
+			return m, nil // from a view that has since been closed
+		}
+		cmd, _ := m.detail.update(msg)
+		return m, cmd
 	case tickMsg:
 		return m, m.fetch
 	case containersMsg:
@@ -103,6 +128,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tick()
 	}
 
+	if m.detail != nil {
+		cmd, _ := m.detail.update(msg) // e.g. mouse wheel, cursor blink
+		return m, cmd
+	}
+
 	cursor := m.table.Cursor()
 	var cmd tea.Cmd
 	m.table, cmd = m.table.Update(msg)
@@ -110,6 +140,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.render() // the selected row is rendered without state colour
 	}
 	return m, cmd
+}
+
+func msgGen(msg tea.Msg) int {
+	switch msg := msg.(type) {
+	case inspectMsg:
+		return msg.gen
+	case logMsg:
+		return msg.gen
+	case logEndMsg:
+		return msg.gen
+	}
+	return -1
 }
 
 func (m *Model) render() {
@@ -122,9 +164,14 @@ func (m Model) View() tea.View {
 	if host == "" {
 		host = "default socket"
 	}
+	if m.detail != nil {
+		v := tea.NewView(m.detail.view(host))
+		v.AltScreen = true
+		return v
+	}
 	title := titleStyle.Render("dockhand") + dimStyle.Render(" · "+host)
 
-	status := dimStyle.Render(fmt.Sprintf("%d containers · ↑/↓ move · q quit", len(m.table.Rows())))
+	status := dimStyle.Render(fmt.Sprintf("%d containers · ↑/↓ move · enter open · q quit", len(m.table.Rows())))
 	if !m.updated.IsZero() {
 		status += dimStyle.Render(" · updated " + m.updated.Format("15:04:05"))
 	}
