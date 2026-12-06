@@ -21,7 +21,20 @@ var (
 	titleStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("12"))
 	dimStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
 	errStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("9"))
+
+	stateStyles = map[string]lipgloss.Style{
+		"running":    lipgloss.NewStyle().Foreground(lipgloss.Color("2")),
+		"unhealthy":  lipgloss.NewStyle().Foreground(lipgloss.Color("3")),
+		"restarting": lipgloss.NewStyle().Foreground(lipgloss.Color("3")),
+		"paused":     lipgloss.NewStyle().Foreground(lipgloss.Color("3")),
+		"exited":     lipgloss.NewStyle().Foreground(lipgloss.Color("1")),
+		"dead":       lipgloss.NewStyle().Foreground(lipgloss.Color("1")),
+		"created":    dimStyle,
+		"removing":   dimStyle,
+	}
 )
+
+const maxNameWidth = 40
 
 type (
 	containersMsg []container.Summary
@@ -36,6 +49,8 @@ type Model struct {
 	err     error
 	updated time.Time
 	width   int
+
+	containers []container.Summary // sorted by name
 }
 
 func New(cli *client.Client, host string) Model {
@@ -72,23 +87,34 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = msg.Width
 		m.table.SetWidth(msg.Width)
 		m.table.SetHeight(msg.Height - 4) // title + blank line + status line
-		m.table.SetColumns(columns(msg.Width))
+		m.render()
 		return m, nil
 	case tickMsg:
 		return m, m.fetch
 	case containersMsg:
 		m.err = nil
 		m.updated = time.Now()
-		m.table.SetRows(rows(msg))
+		m.containers = msg
+		sort.Slice(m.containers, func(i, j int) bool { return name(m.containers[i]) < name(m.containers[j]) })
+		m.render()
 		return m, tick()
 	case errMsg:
 		m.err = msg.err
 		return m, tick()
 	}
 
+	cursor := m.table.Cursor()
 	var cmd tea.Cmd
 	m.table, cmd = m.table.Update(msg)
+	if m.table.Cursor() != cursor {
+		m.render() // the selected row is rendered without state colour
+	}
 	return m, cmd
+}
+
+func (m *Model) render() {
+	m.table.SetColumns(columns(m.width, m.containers))
+	m.table.SetRows(rows(m.containers, m.table.Cursor()))
 }
 
 func (m Model) View() tea.View {
@@ -111,25 +137,51 @@ func (m Model) View() tea.View {
 	return v
 }
 
-func columns(width int) []table.Column {
-	const id, state, status, padding = 12, 10, 24, 10 // 5 columns × 1 cell padding each side
-	flex := max(width-id-state-status-padding, 20)
+// columns sizes each column to its content. NAME is capped at maxNameWidth;
+// IMAGE absorbs any shortfall and is truncated (with …) on narrow terminals.
+func columns(width int, cs []container.Summary) []table.Column {
+	fit := func(title string, field func(container.Summary) string) int {
+		w := len(title)
+		for _, c := range cs {
+			w = max(w, lipgloss.Width(field(c)))
+		}
+		return w
+	}
+	const idW, padding = 12, 10 // 5 columns × 1 cell padding each side
+	nameW := min(fit("NAME", name), maxNameWidth)
+	stateW := fit("STATE", state)
+	statusW := fit("STATUS", func(c container.Summary) string { return c.Status })
+	imageW := min(fit("IMAGE", func(c container.Summary) string { return image(c.Image) }),
+		max(width-nameW-stateW-statusW-idW-padding, 10))
 	return []table.Column{
-		{Title: "NAME", Width: flex * 2 / 5},
-		{Title: "STATE", Width: state},
-		{Title: "IMAGE", Width: flex - flex*2/5},
-		{Title: "STATUS", Width: status},
-		{Title: "ID", Width: id},
+		{Title: "NAME", Width: nameW},
+		{Title: "STATE", Width: stateW},
+		{Title: "IMAGE", Width: imageW},
+		{Title: "STATUS", Width: statusW},
+		{Title: "ID", Width: idW},
 	}
 }
 
-func rows(cs []container.Summary) []table.Row {
-	sort.Slice(cs, func(i, j int) bool { return name(cs[i]) < name(cs[j]) })
+// rows renders cs as table rows. The state of the selected row is left
+// uncoloured: a cell's colour reset would otherwise cut the row highlight short.
+func rows(cs []container.Summary, selected int) []table.Row {
 	out := make([]table.Row, len(cs))
 	for i, c := range cs {
-		out[i] = table.Row{name(c), string(c.State), image(c.Image), c.Status, shortID(c.ID)}
+		st := state(c)
+		if i != selected {
+			st = stateStyles[st].Render(st)
+		}
+		out[i] = table.Row{name(c), st, image(c.Image), c.Status, shortID(c.ID)}
 	}
 	return out
+}
+
+// state is the container state, with "unhealthy" taking precedence over "running".
+func state(c container.Summary) string {
+	if c.State == container.StateRunning && c.Health != nil && c.Health.Status == container.Unhealthy {
+		return "unhealthy"
+	}
+	return string(c.State)
 }
 
 func name(c container.Summary) string {
