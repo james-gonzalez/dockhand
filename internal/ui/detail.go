@@ -289,10 +289,11 @@ func (d *detail) view(host, notice string) string {
 	if d.user != "" {
 		shells = "e shell (" + d.user + ") · r root"
 	}
+	shells += " · s/R/p/D stop·restart·pause·remove"
 	var footer string
 	switch {
 	case notice != "":
-		footer = errStyle.Render(notice)
+		footer = notice
 	case d.filtering:
 		footer = d.filter.View()
 	case d.tab == tabLogs:
@@ -307,5 +308,5 @@ func (d *detail) view(host, notice string) string {
 	default:
 		footer = dimStyle.Render("esc back · tab next · " + shells + " · ↑/↓ scroll")
 	}
-	return title + "\n\n" + body + "\n\n" + footer
+	return title + "\n\n" + body + "\n\n" + ansi.Truncate(footer, max(d.width, 1), "…")
 }

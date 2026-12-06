@@ -11,6 +11,7 @@ import (
 	"charm.land/bubbles/v2/table"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 )
@@ -38,6 +39,7 @@ const maxNameWidth = 40
 
 type (
 	containersMsg []container.Summary
+	refreshedMsg  []container.Summary // out-of-band refresh (after an action); doesn't schedule a tick
 	errMsg        struct{ err error }
 	tickMsg       struct{}
 )
@@ -54,7 +56,13 @@ type Model struct {
 	containers []container.Summary // sorted by name
 	detail     *detail             // open container view, or nil
 	gen        int                 // incremented per detail view; tags its async messages
-	notice     string              // shown in the footer until the next key press
+	notice     string              // styled; shown in the footer until the next key press
+	confirm    *pending            // action awaiting y/N
+}
+
+type pending struct {
+	act      action
+	id, name string
 }
 
 func New(cli *client.Client, host string) Model {
@@ -84,6 +92,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.KeyPressMsg:
 		m.notice = ""
+		if p := m.confirm; p != nil {
+			m.confirm = nil
+			if msg.String() == "y" {
+				return m, m.start(p.act, p.id, p.name)
+			}
+			m.notice = dimStyle.Render(p.act.verb + " cancelled")
+			return m, nil
+		}
 		typing := m.detail != nil && m.detail.filtering
 		switch k := msg.String(); {
 		case k == "ctrl+c", k == "q" && !typing:
@@ -93,6 +109,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, shell(m.host, id, name, k == "r")
 			}
 			return m, nil
+		case (k == "s" || k == "R" || k == "p" || k == "D") && !typing:
+			id, name, ok := m.target()
+			if !ok {
+				return m, nil
+			}
+			act, _ := actionFor(k, m.stateOf(id), name)
+			if act.confirm != "" {
+				m.confirm = &pending{act, id, name}
+				m.notice = pendingStyle.Render(act.confirm + " [y/N]")
+				return m, nil
+			}
+			return m, m.start(act, id, name)
 		}
 		if m.detail != nil {
 			cmd, done := m.detail.update(msg)
@@ -118,8 +146,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case execDoneMsg:
-		m.notice = msg.notice
+		if msg.notice != "" {
+			m.notice = errStyle.Render(msg.notice)
+		}
 		return m, nil
+	case actionDoneMsg:
+		if msg.err != nil {
+			m.notice = errStyle.Render(msg.act.verb + " " + msg.name + ": " + msg.err.Error())
+		} else {
+			m.notice = okStyle.Render(msg.act.verb + " " + msg.name + ": done")
+			if msg.act.removes && m.detail != nil && m.detail.id == msg.id {
+				m.detail.close() // its container no longer exists
+				m.detail = nil
+			}
+		}
+		return m, m.refresh
 	case execProbeMsg:
 		return m, probe(msg)
 	case inspectMsg, inspectTickMsg, logMsg, logEndMsg, statsMsg, statsEndMsg:
@@ -131,12 +172,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tickMsg:
 		return m, m.fetch
 	case containersMsg:
-		m.err = nil
-		m.updated = time.Now()
-		m.containers = msg
-		sort.Slice(m.containers, func(i, j int) bool { return name(m.containers[i]) < name(m.containers[j]) })
-		m.render()
+		m.setContainers(msg)
 		return m, tick()
+	case refreshedMsg:
+		m.setContainers(msg)
+		return m, nil
 	case errMsg:
 		m.err = msg.err
 		return m, tick()
@@ -156,7 +196,46 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-// target is the container that e/r act on: the open one, else the selected row.
+func (m *Model) setContainers(cs []container.Summary) {
+	m.err = nil
+	m.updated = time.Now()
+	m.containers = cs
+	sort.Slice(m.containers, func(i, j int) bool { return name(m.containers[i]) < name(m.containers[j]) })
+	if c := m.table.Cursor(); c >= len(cs) && len(cs) > 0 {
+		m.table.SetCursor(len(cs) - 1) // e.g. the last row was just removed
+	}
+	m.render()
+}
+
+// refresh re-lists containers right away, e.g. after an action, without
+// starting a second polling loop.
+func (m Model) refresh() tea.Msg {
+	if cs, ok := m.fetch().(containersMsg); ok {
+		return refreshedMsg(cs)
+	}
+	return nil
+}
+
+func (m *Model) start(act action, id, name string) tea.Cmd {
+	m.notice = pendingStyle.Render(act.doing + " " + name + "…")
+	return runAction(m.cli, act, id, name)
+}
+
+// stateOf returns a container's state, preferring the open view's inspect
+// data (refreshed every 3s) over the list's (every 2s, but may lag an action).
+func (m Model) stateOf(id string) container.ContainerState {
+	if d := m.detail; d != nil && d.id == id && d.ov.info != nil && d.ov.info.State != nil {
+		return d.ov.info.State.Status
+	}
+	for _, c := range m.containers {
+		if c.ID == id {
+			return c.State
+		}
+	}
+	return ""
+}
+
+// target is the container that keys act on: the open one, else the selected row.
 func (m Model) target() (id, label string, ok bool) {
 	if m.detail != nil {
 		return m.detail.id, m.detail.name, true
@@ -203,7 +282,7 @@ func (m Model) View() tea.View {
 	}
 	title := titleStyle.Render("dockhand") + dimStyle.Render(" · "+host)
 
-	status := dimStyle.Render(fmt.Sprintf("%d containers · ↑/↓ move · enter open · e shell · r root shell · q quit", len(m.table.Rows())))
+	status := dimStyle.Render(fmt.Sprintf("%d containers · enter open · e shell · r root shell · s stop/start · R restart · p pause · D remove · q quit", len(m.table.Rows())))
 	if !m.updated.IsZero() {
 		status += dimStyle.Render(" · updated " + m.updated.Format("15:04:05"))
 	}
@@ -211,8 +290,9 @@ func (m Model) View() tea.View {
 		status = errStyle.Render("error: " + m.err.Error())
 	}
 	if m.notice != "" {
-		status = errStyle.Render(m.notice)
+		status = m.notice
 	}
+	status = ansi.Truncate(status, max(m.width, 1), "…") // a wrapped footer would push the table up
 
 	v := tea.NewView(title + "\n\n" + m.table.View() + "\n" + status)
 	v.AltScreen = true
