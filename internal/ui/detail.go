@@ -289,7 +289,6 @@ func (d *detail) view(host, notice string) string {
 	if d.user != "" {
 		shells = "e shell (" + d.user + ") · r root"
 	}
-	shells += " · s/R/p/D stop·restart·pause·remove"
 	var footer string
 	switch {
 	case notice != "":
@@ -301,12 +300,12 @@ func (d *detail) view(host, notice string) string {
 		if !d.following {
 			state = "stream ended"
 		}
-		footer = dimStyle.Render("esc back · tab next · / filter · " + shells + " · g/G top/bottom · " + state)
+		footer = dimStyle.Render("esc back · tab next · / filter · " + shells + " · ? help · " + state)
 		if q := d.filter.Value(); q != "" {
 			footer = dimStyle.Render("filter: ") + q + dimStyle.Render(" (esc to clear) · ") + dimStyle.Render(state)
 		}
 	default:
-		footer = dimStyle.Render("esc back · tab next · " + shells + " · ↑/↓ scroll")
+		footer = dimStyle.Render("esc back · tab next · " + shells + " · ? help")
 	}
 	return title + "\n\n" + body + "\n\n" + ansi.Truncate(footer, max(d.width, 1), "…")
 }

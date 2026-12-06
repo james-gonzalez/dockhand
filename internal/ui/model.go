@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"charm.land/bubbles/v2/table"
+	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -58,6 +59,7 @@ type Model struct {
 	height  int
 
 	containers []container.Summary // sorted by name
+	shown      []container.Summary // containers matching the filter; table rows index into this
 	detail     *detail             // open container view, or nil
 	gen        int                 // incremented per detail view; tags its async messages
 	notice     string              // styled; shown in the footer until the next key press
@@ -75,6 +77,10 @@ type Model struct {
 	lastEvent int64 // TimeNano of the newest event, to resume after a reconnect
 	evErr     error
 	showExec  bool
+
+	filter    textinput.Model // list filter; cleared when switching pages
+	filtering bool            // typing into filter
+	help      bool            // help screen open
 }
 
 type pending struct {
@@ -83,7 +89,11 @@ type pending struct {
 }
 
 func New(cli *client.Client, host string) Model {
-	return Model{cli: cli, host: host, table: table.New(table.WithFocused(true)), res: table.New(table.WithFocused(true))}
+	f := textinput.New()
+	f.Prompt = "/"
+	f.Placeholder = "filter"
+	return Model{cli: cli, host: host, filter: f,
+		table: table.New(table.WithFocused(true)), res: table.New(table.WithFocused(true))}
 }
 
 func (m Model) Init() tea.Cmd {
@@ -116,6 +126,31 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, m.start(p.act, p.id, p.name)
 			}
 			m.notice = dimStyle.Render(p.act.verb + " cancelled")
+			return m, nil
+		}
+		if m.help {
+			m.help = msg.String() == "ctrl+c" // any key closes help; ctrl+c still quits below
+			if !m.help {
+				return m, nil
+			}
+		}
+		if m.filtering {
+			switch msg.String() {
+			case "enter":
+				m.filtering = false
+				m.filter.Blur()
+			case "esc":
+				m.clearFilter()
+			default:
+				var cmd tea.Cmd
+				m.filter, cmd = m.filter.Update(msg)
+				m.applyFilter()
+				return m, cmd
+			}
+			return m, nil
+		}
+		if msg.String() == "?" && !(m.detail != nil && m.detail.filtering) {
+			m.help = true
 			return m, nil
 		}
 		typing := m.detail != nil && m.detail.filtering
@@ -159,8 +194,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.page = page(k[0] - '1')
 			}
 			m.res.SetCursor(0)
-			m.renderRes()
+			m.clearFilter() // also re-renders
 			return m, fetchPage(m.cli, m.page)
+		case "/":
+			m.filtering = true
+			return m, m.filter.Focus()
+		case "esc":
+			if m.filter.Value() != "" {
+				m.clearFilter()
+				return m, nil
+			}
 		case "x":
 			if m.page == pageEvents {
 				m.showExec = !m.showExec
@@ -168,8 +211,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		}
-		if msg.String() == "enter" && m.page == pageContainers && len(m.containers) > 0 {
-			c := m.containers[m.table.Cursor()]
+		if msg.String() == "enter" && m.page == pageContainers && len(m.shown) > 0 {
+			c := m.shown[m.table.Cursor()]
 			m.gen++
 			m.detail = newDetail(m.cli, m.gen, c.ID, name(c), m.width, m.height)
 			return m, m.detail.init()
@@ -288,11 +331,36 @@ func (m *Model) setContainers(cs []container.Summary) {
 	m.updated = time.Now()
 	m.containers = cs
 	sort.Slice(m.containers, func(i, j int) bool { return name(m.containers[i]) < name(m.containers[j]) })
-	if c := m.table.Cursor(); c >= len(cs) && len(cs) > 0 {
-		m.table.SetCursor(len(cs) - 1) // e.g. the last row was just removed
-	}
 	m.render()
 	m.renderRes() // "used by" columns depend on containers
+}
+
+func (m *Model) applyFilter() {
+	m.table.SetCursor(0)
+	m.res.SetCursor(0)
+	m.render()
+	m.renderRes()
+}
+
+func (m *Model) clearFilter() {
+	m.filtering = false
+	m.filter.Blur()
+	m.filter.Reset()
+	m.applyFilter()
+}
+
+// matches reports whether any field contains the filter (case-insensitive).
+func (m Model) matches(fields ...string) bool {
+	q := strings.ToLower(m.filter.Value())
+	if q == "" {
+		return true
+	}
+	for _, f := range fields {
+		if strings.Contains(strings.ToLower(ansi.Strip(f)), q) {
+			return true
+		}
+	}
+	return false
 }
 
 // renderRes rebuilds the table for the current non-container page.
@@ -320,9 +388,18 @@ func (m *Model) renderRes() {
 	default:
 		return
 	}
+	shown := rows[:0:0]
+	for _, r := range rows {
+		if m.matches(r...) {
+			shown = append(shown, r)
+		}
+	}
 	m.res.SetRows(nil) // columns and rows must agree while switching pages
-	m.res.SetColumns(fitColumns(titles, rows, m.width, flex))
-	m.res.SetRows(rows)
+	m.res.SetColumns(fitColumns(titles, shown, m.width, flex))
+	m.res.SetRows(shown)
+	if c := m.res.Cursor(); c >= len(shown) && len(shown) > 0 {
+		m.res.SetCursor(len(shown) - 1)
+	}
 }
 
 func (m Model) containerName(id string) string {
@@ -368,10 +445,10 @@ func (m Model) target() (id, label string, ok bool) {
 	if m.detail != nil {
 		return m.detail.id, m.detail.name, true
 	}
-	if m.page != pageContainers || len(m.containers) == 0 {
+	if m.page != pageContainers || len(m.shown) == 0 {
 		return "", "", false
 	}
-	c := m.containers[m.table.Cursor()]
+	c := m.shown[m.table.Cursor()]
 	return c.ID, name(c), true
 }
 
@@ -394,14 +471,28 @@ func msgGen(msg tea.Msg) int {
 }
 
 func (m *Model) render() {
-	m.table.SetColumns(columns(m.width, m.containers))
-	m.table.SetRows(rows(m.containers, m.table.Cursor()))
+	m.shown = m.shown[:0:0]
+	for _, c := range m.containers {
+		if m.matches(name(c), string(state(c)), image(c.Image), c.Status, c.ID) {
+			m.shown = append(m.shown, c)
+		}
+	}
+	if c := m.table.Cursor(); c >= len(m.shown) && len(m.shown) > 0 {
+		m.table.SetCursor(len(m.shown) - 1) // e.g. the last row was just removed
+	}
+	m.table.SetColumns(columns(m.width, m.shown))
+	m.table.SetRows(rows(m.shown, m.table.Cursor()))
 }
 
 func (m Model) View() tea.View {
 	host := m.host
 	if host == "" {
 		host = "default socket"
+	}
+	if m.help {
+		v := tea.NewView(helpView())
+		v.AltScreen = true
+		return v
 	}
 	if m.detail != nil {
 		v := tea.NewView(m.detail.view(host, m.notice))
@@ -424,7 +515,7 @@ func (m Model) View() tea.View {
 	switch m.page {
 	case pageContainers:
 		body = m.table.View()
-		status = dimStyle.Render(fmt.Sprintf("%d containers · enter open · e shell · r root shell · s stop/start · R restart · p pause · D remove · tab switch · q quit", len(m.table.Rows())))
+		status = dimStyle.Render(fmt.Sprintf("%d containers · enter open · e/r shell · s/R/p/D actions · / filter · ? help", len(m.containers)))
 	case pageEvents:
 		exec := "exec events hidden, x to show"
 		if m.showExec {
@@ -436,18 +527,32 @@ func (m Model) View() tea.View {
 		if oldest := merge(m.evs[:min(len(m.evs), 1)], m.execEvs[:min(len(m.execEvs), 1)]); len(oldest) > 0 {
 			since = " since " + time.Unix(0, oldest[0].TimeNano).Local().Format("15:04:05")
 		}
-		status = dimStyle.Render(fmt.Sprintf("%d events%s · %s · tab switch · q quit", n, since, exec))
+		status = dimStyle.Render(fmt.Sprintf("%d events%s · %s · / filter · ? help", n, since, exec))
 		if m.evErr != nil {
 			status = errStyle.Render("event stream: " + m.evErr.Error() + " (reconnecting)")
 		}
 	default:
-		status = dimStyle.Render(fmt.Sprintf("%d %s · tab switch · q quit", n, strings.ToLower(pageNames[m.page])))
+		status = dimStyle.Render(fmt.Sprintf("%d %s · / filter · tab switch · ? help", n, strings.ToLower(pageNames[m.page])))
 	}
 	if !m.updated.IsZero() && m.page != pageEvents {
 		status += dimStyle.Render(" · updated " + m.updated.Format("15:04:05"))
 	}
 	if m.err != nil {
 		status = errStyle.Render("error: " + m.err.Error())
+	}
+	if q := m.filter.Value(); q != "" && !m.filtering {
+		shown, total := len(m.res.Rows()), -1
+		if m.page == pageContainers {
+			shown, total = len(m.shown), len(m.containers)
+		}
+		status = dimStyle.Render("filter: ") + q + dimStyle.Render(fmt.Sprintf(" · %d shown", shown))
+		if total >= 0 {
+			status += dimStyle.Render(fmt.Sprintf(" of %d", total))
+		}
+		status += dimStyle.Render(" · esc clears · ? help")
+	}
+	if m.filtering {
+		status = m.filter.View()
 	}
 	if m.notice != "" {
 		status = m.notice

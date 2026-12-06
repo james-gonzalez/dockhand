@@ -11,10 +11,18 @@ import (
 	"github.com/james-gonzalez/dockhand/internal/ui"
 )
 
+// version is set at release time by GoReleaser.
+var version = "dev"
+
 func main() {
+	showVersion := flag.Bool("version", false, "print the version and exit")
 	host := flag.String("host", "", "daemon address, e.g. ssh://james@nas.lan or unix:///var/run/docker.sock")
 	dockerContext := flag.String("context", "", "docker context name (see `docker context ls`)")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("dockhand", version)
+		return
+	}
 
 	if err := run(*host, *dockerContext); err != nil {
 		fmt.Fprintln(os.Stderr, "dockhand:", err)
